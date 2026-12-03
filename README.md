@@ -25,7 +25,8 @@ changed? commit to main, start Update docs     open a PR for review (never pushe
 | `rules/` | Rule summaries, one page per ruleset |
 | `discussions/` | Discussion digests, with FedRAMP staff positions |
 | `changelog.mdx` | "What changed" |
-| `CLAUDE.md` | House style and rules for the update agent |
+| `HOUSE-STYLE.md` | House style and rules for writers and the update agent |
+| `CLAUDE.md` | Short agent entry point; points to `HOUSE-STYLE.md` |
 
 `upstream/` and `data/` are excluded from the site by `.mintignore`.
 

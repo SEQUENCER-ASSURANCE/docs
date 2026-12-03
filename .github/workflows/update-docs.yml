@@ -118,7 +118,7 @@ jobs:
           allowed_bots: "github-actions,github-actions[bot]"
           prompt: |
             You maintain this Mintlify site of FedRAMP rule summaries and discussion digests for CSP clients.
-            Read CLAUDE.md first and follow it exactly, especially the content rules and the update agent procedure.
+            Read CLAUDE.md and HOUSE-STYLE.md first and follow them exactly, especially the content rules and the update agent procedure.
 
             The nightly sync committed new source data in ${{ steps.range.outputs.base }}..${{ steps.range.outputs.head }}.
             Inspect it with `git diff ${{ steps.range.outputs.base }} ${{ steps.range.outputs.head }} -- upstream` and by reading the

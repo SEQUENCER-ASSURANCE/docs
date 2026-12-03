@@ -1,0 +1,8 @@
+{
+  "tools": {
+    "python3": "xcode-select --install",
+    "git": "xcode-select --install",
+    "gh": "brew install gh && gh auth login",
+    "node": "brew install node"
+  }
+}
