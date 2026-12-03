@@ -2,12 +2,14 @@
 # .git, .github, .claude, .agents, .idea, node_modules,
 # README.md, LICENSE.md, CHANGELOG.md, CONTRIBUTING.md
 
-# Machine-managed source data. Never rendered; see CLAUDE.md.
+# Machine-managed source data and repo notes. Never rendered; see HOUSE-STYLE.md.
 upstream/
 data/
 scripts/
 CLAUDE.md
 AGENTS.md
+HOUSE-STYLE.md
+toolchain.json
 
 # Draft content
 drafts/

@@ -1,0 +1,13 @@
+{
+  "extraKnownMarketplaces": {
+    "sequencer": {
+      "source": {
+        "source": "github",
+        "repo": "SEQUENCER-ASSURANCE/brain"
+      }
+    }
+  },
+  "enabledPlugins": {
+    "brain@sequencer": true
+  }
+}
