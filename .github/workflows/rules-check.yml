@@ -2,15 +2,13 @@ name: FedRAMP rules check
 
 # Fails when the FedRAMP rules commit docs mirrors (upstream/_sources.json) isn't the one
 # brain approves (fedramp-rules.lock.json), and when this repo's lock differs from brain's.
-# Runs on PRs, on main, and after every Nightly sync (whose pushes don't trigger `push`).
+# Runs on PRs and on main. Nightly sync's PRs are opened and merged as the sequencer-bot App,
+# so they trigger `pull_request` and `push` like any other.
 
 on:
   pull_request:
   push:
     branches: [main]
-  workflow_run:
-    workflows: ["Nightly sync"]
-    types: [completed]
   workflow_dispatch:
 
 permissions:
@@ -23,9 +21,6 @@ jobs:
       HAS_BOT_KEY: ${{ secrets.SEQUENCER_BOT_PRIVATE_KEY != '' }}
     steps:
       - uses: actions/checkout@v5
-        with:
-          # After Nightly sync, check what it just committed to main.
-          ref: ${{ github.event_name == 'workflow_run' && 'main' || '' }}
 
       - name: Unit tests
         run: python3 -m unittest discover -s tests

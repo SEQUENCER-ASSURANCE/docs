@@ -20,7 +20,7 @@ update agent procedure. The nightly Update docs workflow's agent follows it too.
 - Any new `.md` or `.mdx` file renders on the site unless `.mintignore` lists it. Repo notes go in `README.md` (ignored by Mintlify) or a file listed in `.mintignore`.
 - Tests: `python3 -m unittest discover -s tests`. Rules lock check: `python3 scripts/check-rules-sync.py` (CI runs it in `rules-check.yml`).
 - Mintlify build check (needs node): `npx --yes mint@4 validate && npx --yes mint@4 broken-links`.
-- Workflows and the auto-merge guards: README.md and `.github/workflows/update-docs.yml`.
+- Workflows and the auto-merge guards: README.md, `.github/workflows/sync.yml` (merges its own data PR once CI passes) and `.github/workflows/update-docs.yml`.
 
 ## Agent skills
 

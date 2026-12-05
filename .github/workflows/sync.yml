@@ -2,7 +2,22 @@ name: Nightly sync
 
 # Refreshes upstream/ (mirror of FedRAMP/2026-markdown) and data/discussions/
 # (FedRAMP/community GitHub Discussions). No AI runs here. If anything changed,
-# it commits the data to main and starts the "Update docs" workflow.
+# it commits the data to an auto/sync-* branch, opens a PR to main, waits for
+# that PR's CI (jobs `check` and `gitleaks`), merges it with a merge commit,
+# then starts the "Update docs" workflow on the merge commit.
+#
+# main only takes changes through a PR, with no bypass actors (brain's
+# github-security.md, S-03). The PR is opened and merged as the sequencer-bot
+# GitHub App, not GITHUB_TOKEN, for two reasons: this repo doesn't let
+# GITHUB_TOKEN open PRs, and PRs and merges made with GITHUB_TOKEN don't
+# trigger other workflows, so CI wouldn't run on the PR. The App's PR runs the
+# same CI as any other PR, and its merge triggers the usual `push` runs on main.
+#
+# If CI fails or doesn't finish, the PR stays open with a comment naming what
+# failed, this run fails, and Update docs isn't started. Later runs skip with a
+# warning while an auto/sync-* PR is open, so a stuck PR is never duplicated.
+# Nothing is lost: once it's merged or closed, the next run mirrors the full
+# upstream again and the discussions sync resumes from the state on main.
 
 on:
   schedule:
@@ -14,20 +29,33 @@ on:
         type: boolean
         default: false
 
-permissions:
-  contents: write # commit refreshed data to main
-  actions: write  # start the update-docs workflow
+# Nothing by default; each job grants only what it needs.
+permissions: {}
 
 concurrency:
   group: sync
   cancel-in-progress: false
 
+env:
+  # How long to wait for the PR's CI before leaving it for a human.
+  CI_TIMEOUT_MINUTES: 40
+
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
+    permissions:
+      contents: read # check out main; pushing and merging use the sequencer-bot App token
+      checks: read   # read the sync PR's CI results (check runs `check` and `gitleaks`)
+    env:
+      HAS_BOT_KEY: ${{ secrets.SEQUENCER_BOT_PRIVATE_KEY != '' }}
+    outputs:
+      merge_sha: ${{ steps.merge.outputs.merge_sha }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          # Pushes use the App token set up below, not GITHUB_TOKEN.
+          persist-credentials: false
 
       - uses: actions/setup-python@v6
         with:
@@ -44,14 +72,15 @@ jobs:
 
       - name: Sync FedRAMP community discussions
         env:
+          # Reads the public FedRAMP/community Discussions only.
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           # Full rescan on Sundays (or on request); incremental otherwise.
           if [ "${{ inputs.full }}" = "true" ] || [ "$(date -u +%u)" = "7" ]; then FULL=--full; fi
           python scripts/fedramp_discussions_sync.py --out data/discussions $FULL
 
-      - name: Commit if anything changed
-        id: commit
+      - name: Check for changes
+        id: changes
         run: |
           git add -A upstream data
           # state.sqlite is rewritten on every run, so it doesn't count as a change on its own.
@@ -61,21 +90,192 @@ jobs:
             exit 0
           fi
           git diff --cached --stat -- upstream data ':(exclude)data/discussions/state.sqlite' | tail -n 40
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          BEFORE=$(git rev-parse HEAD)
-          git commit -q -m "Sync upstream rules and discussions ($(date -u +%Y-%m-%d))"
-          git push origin HEAD:main
           echo "changed=true" >> "$GITHUB_OUTPUT"
-          echo "base=$BEFORE" >> "$GITHUB_OUTPUT"
+
+      - name: Fail without the sequencer-bot App
+        if: steps.changes.outputs.changed == 'true' && env.HAS_BOT_KEY != 'true'
+        run: |
+          echo "::error::Data changed, but the sequencer-bot App key isn't available to this run, so the sync can't open its PR."
+          exit 1
+
+      - name: Get a sequencer-bot token for docs
+        id: app-token
+        if: steps.changes.outputs.changed == 'true'
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.SEQUENCER_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.SEQUENCER_BOT_PRIVATE_KEY }}
+          owner: SEQUENCER-ASSURANCE
+          repositories: docs
+          permission-contents: write      # push the auto/sync-* branch and merge the PR
+          permission-pull-requests: write # open, comment on and merge the PR
+
+      - name: Skip if an earlier sync PR is still open
+        id: gate
+        if: steps.changes.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          OPEN=$(gh pr list --state open --base main --limit 50 --json number,headRefName \
+            --jq '[.[] | select(.headRefName | startswith("auto/sync-")) | "#\(.number)"] | join(" ")')
+          if [ -n "$OPEN" ]; then
+            echo "::warning::Sync PR(s) still open: $OPEN. Not opening another. Merge or close them; the next run picks up everything since."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Commit, push a branch and open a PR
+        id: open
+        if: steps.changes.outputs.changed == 'true' && steps.gate.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          DATE=$(date -u +%Y-%m-%d)
+          # Not auto/update-*: Update docs keys its own open-PR gate on that prefix.
+          BRANCH="auto/sync-$DATE-${{ github.run_id }}"
+          USER_ID=$(gh api "/users/${APP_SLUG}[bot]" --jq .id)
+          git config user.name "${APP_SLUG}[bot]"
+          git config user.email "${USER_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
+          gh auth setup-git
+          git switch -c "$BRANCH"
+          git commit -q -m "Sync upstream rules and discussions ($DATE)"
+          git push -u origin "$BRANCH"
+          {
+            echo "Nightly sync of raw source data: \`upstream/\` (FedRAMP/2026-markdown) and \`data/discussions/\` (FedRAMP/community). No AI wrote this. The Update docs workflow edits the pages after this merges."
+            echo
+            echo "The sync merges this PR itself once CI (\`check\`, \`gitleaks\`) passes. If CI fails, it stays open for review."
+            echo
+            echo '```'
+            git diff --stat=100 HEAD~1 HEAD -- upstream data ':(exclude)data/discussions/state.sqlite' | tail -n 60
+            echo '```'
+            echo
+            echo "Run: $RUN_URL"
+          } > "$RUNNER_TEMP/pr-body.md"
+          PR_URL=$(gh pr create --base main --head "$BRANCH" \
+            --title "Sync upstream rules and discussions ($DATE)" --body-file "$RUNNER_TEMP/pr-body.md")
+          echo "$PR_URL"
+          echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
           echo "head=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-      - name: Start the update-docs workflow
-        if: steps.commit.outputs.changed == 'true'
+      - name: Wait for the PR's CI
+        id: ci
+        if: steps.open.outputs.pr_url != ''
         env:
           GH_TOKEN: ${{ github.token }}
-        # No base: update-docs starts from the last sync a nightly PR covered, so syncs
-        # skipped while a nightly PR was open still get processed.
+          HEAD_SHA: ${{ steps.open.outputs.head }}
         run: |
-          gh workflow run update-docs.yml --ref main \
-            -f head=${{ steps.commit.outputs.head }}
+          set -euo pipefail
+          REQUIRED="check gitleaks"
+          DEADLINE=$((SECONDS + CI_TIMEOUT_MINUTES * 60))
+          while :; do
+            # Latest check run per name on the PR head.
+            RUNS=$(gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/check-runs?filter=latest&per_page=100" \
+              --jq '.check_runs[] | "\(.name)\t\(.status)\t\(.conclusion // "")\t\(.html_url)"')
+            PENDING=()
+            FAILED=()
+            for NAME in $REQUIRED; do
+              LINE=$(printf '%s\n' "$RUNS" | awk -F'\t' -v n="$NAME" '$1 == n' | head -n 1)
+              STATUS=$(printf '%s' "$LINE" | cut -f2)
+              CONCLUSION=$(printf '%s' "$LINE" | cut -f3)
+              URL=$(printf '%s' "$LINE" | cut -f4)
+              if [ "$STATUS" != "completed" ]; then
+                PENDING+=("$NAME")
+              elif [ "$CONCLUSION" != "success" ]; then
+                FAILED+=("\`$NAME\` ($CONCLUSION): $URL")
+              fi
+            done
+            if [ ${#FAILED[@]} -gt 0 ]; then
+              printf -- '- %s\n' "${FAILED[@]}" > "$RUNNER_TEMP/ci-failed.md"
+              echo "passed=false" >> "$GITHUB_OUTPUT"
+              break
+            fi
+            if [ ${#PENDING[@]} -eq 0 ]; then
+              echo "CI passed: $REQUIRED"
+              echo "passed=true" >> "$GITHUB_OUTPUT"
+              break
+            fi
+            if [ "$SECONDS" -ge "$DEADLINE" ]; then
+              echo "- Didn't finish within $CI_TIMEOUT_MINUTES minutes: ${PENDING[*]}" > "$RUNNER_TEMP/ci-failed.md"
+              echo "passed=false" >> "$GITHUB_OUTPUT"
+              break
+            fi
+            echo "Waiting for: ${PENDING[*]}"
+            sleep 30
+          done
+
+      - name: Merge the PR
+        id: merge
+        if: steps.ci.outputs.passed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_URL: ${{ steps.open.outputs.pr_url }}
+          HEAD_SHA: ${{ steps.open.outputs.head }}
+        run: |
+          set -euo pipefail
+          # Merge commits only (brain's work.md). --match-head-commit refuses if the branch moved.
+          # Retry briefly: GitHub may still be computing mergeability right after CI finishes.
+          for ATTEMPT in 1 2 3; do
+            gh pr merge "$PR_URL" --merge --match-head-commit "$HEAD_SHA" && break
+            [ "$ATTEMPT" -lt 3 ] || exit 1
+            sleep 15
+          done
+          MERGE_SHA=$(gh pr view "$PR_URL" --json mergeCommit --jq .mergeCommit.oid)
+          [ -n "$MERGE_SHA" ] || { echo "::error::Merged, but couldn't read the merge commit."; exit 1; }
+          echo "merge_sha=$MERGE_SHA" >> "$GITHUB_OUTPUT"
+          echo "Merged $PR_URL as $MERGE_SHA."
+
+      - name: Leave the PR open with what failed
+        if: steps.open.outputs.pr_url != '' && (failure() || steps.ci.outputs.passed == 'false')
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_URL: ${{ steps.open.outputs.pr_url }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          {
+            echo "Not merged. The nightly sync left this PR open for review because:"
+            echo
+            if [ -s "$RUNNER_TEMP/ci-failed.md" ]; then
+              cat "$RUNNER_TEMP/ci-failed.md"
+            else
+              echo "- A step after opening the PR failed (waiting for CI or merging). See the run."
+            fi
+            echo
+            echo "If \`check\` failed on the rules lock, FedRAMP/rules has likely moved past the release brain approves. See brain's \`docs/runbooks/fedramp-rules-release.md\`."
+            echo "Later syncs skip while this PR is open. Update docs wasn't started."
+            echo
+            echo "Run: $RUN_URL"
+          } > "$RUNNER_TEMP/comment.md"
+          gh pr comment "$PR_URL" --body-file "$RUNNER_TEMP/comment.md"
+          cat "$RUNNER_TEMP/comment.md"
+
+      - name: Fail the run when CI didn't pass
+        if: steps.ci.outputs.passed == 'false'
+        run: |
+          echo "::error::The sync PR's CI didn't pass. See the comment on ${{ steps.open.outputs.pr_url }}."
+          exit 1
+
+  update-docs:
+    needs: sync
+    if: needs.sync.outputs.merge_sha != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write # start the update-docs workflow
+    steps:
+      - name: Start the update-docs workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MERGE_SHA: ${{ needs.sync.outputs.merge_sha }}
+        # No base: update-docs starts from the last sync a nightly PR covered, so syncs
+        # skipped while a nightly PR was open still get processed. Only runs once the
+        # data is on main, at the merge commit.
+        run: gh workflow run update-docs.yml --ref main -f head="$MERGE_SHA"
